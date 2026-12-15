@@ -22,6 +22,7 @@ import ChartRenderer, { DataTable } from './components/ChartRenderer.tsx';
 import DataSourceWorkspace from './components/DataSourceWorkspace.tsx';
 import ObservableTracePanel from './components/ObservableTracePanel.tsx';
 import type {
+  ClarificationHandling,
   DataSourcePublic,
   GlossaryTerm,
   QueryHistoryItem,
@@ -98,6 +99,8 @@ export default function App() {
   const [currentResult, setCurrentResult] = useState<QueryResultPayload | null>(null);
   const [resultTab, setResultTab] = useState<'chart' | 'table'>('chart');
   const [savedAsExample, setSavedAsExample] = useState(false);
+  const [allowClarify, setAllowClarify] = useState(true);
+  const [clarifyInput, setClarifyInput] = useState('');
 
   const activeDataSource =
     dataSources.find((d) => d.id === activeDsId) ?? dataSources[0] ?? null;
@@ -154,13 +157,8 @@ export default function App() {
     };
   }, [loadingQuery]);
 
-  const handleRunQuery = async (overrideQuestion?: string) => {
-    const q = (overrideQuestion ?? questionInput).trim();
-    if (!q || !activeDataSource || loadingQuery) return;
-    if (overrideQuestion) {
-      setQuestionInput(overrideQuestion);
-    }
-
+  const runQuery = async (question: string, clarify?: ClarificationHandling) => {
+    if (!question || !activeDataSource || loadingQuery) return;
     setNavView('query');
     setLoadingQuery(true);
     setQueryError(null);
@@ -172,7 +170,9 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           dataSourceId: activeDataSource.id,
-          question: q,
+          question,
+          allowClarify,
+          ...(clarify ? { clarify } : {}),
         }),
       });
       const data = await res.json();
@@ -182,12 +182,35 @@ export default function App() {
       const result: QueryResultPayload = data.result;
       setCurrentResult(result);
       setResultTab(result.chartType === 'table' ? 'table' : 'chart');
-      await loadDsArtifacts(activeDataSource.id);
+      setClarifyInput('');
+      // 反问等待确认时不写历史；只有最终结果才刷新历史记录
+      if (result.status !== 'clarify') {
+        await loadDsArtifacts(activeDataSource.id);
+      }
     } catch (err) {
       setQueryError(err instanceof Error ? err.message : '请求异常');
     } finally {
       setLoadingQuery(false);
     }
+  };
+
+  const handleRunQuery = async (overrideQuestion?: string) => {
+    const q = (overrideQuestion ?? questionInput).trim();
+    if (!q) return;
+    if (overrideQuestion) {
+      setQuestionInput(overrideQuestion);
+    }
+    await runQuery(q);
+  };
+
+  const handleClarifyAnswer = async (answer: string, skipped = false) => {
+    if (!currentResult || currentResult.status !== 'clarify' || !currentResult.clarification) return;
+    if (!skipped && !answer.trim()) return;
+    const asked = currentResult.clarification.question;
+    await runQuery(
+      currentResult.question,
+      skipped ? { question: asked, skipped: true } : { question: asked, answer: answer.trim() }
+    );
   };
 
   const handleBookmarkAsExample = async () => {
@@ -502,6 +525,22 @@ export default function App() {
                   </button>
                 </div>
 
+                {/* Clarify Toggle */}
+                <div className="flex flex-wrap items-center justify-between gap-2 -mt-1">
+                  <label className="inline-flex items-center gap-2 text-xs text-[#475569] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={allowClarify}
+                      onChange={(e) => setAllowClarify(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-[#2563EB] cursor-pointer"
+                    />
+                    允许先反问确认（不确定时最多问 1 次）
+                  </label>
+                  <span className="text-[11px] text-[#94A3B8]">
+                    关闭后直接按默认理解查询
+                  </span>
+                </div>
+
                 {/* Quick Prompt Buttons */}
                 {activeDataSource && (
                   <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -634,8 +673,84 @@ export default function App() {
                 </section>
               )}
 
+              {/* Clarify Card (waiting for user's confirmation) */}
+              {!loadingQuery &&
+                currentResult &&
+                currentResult.status === 'clarify' &&
+                currentResult.clarification && (
+                  <section className="border border-[#BFDBFE] rounded-xl bg-[#EFF6FF] p-5 space-y-4">
+                    <div className="flex items-start gap-2.5">
+                      <MessageSquare className="w-4 h-4 text-[#2563EB] mt-0.5 shrink-0" />
+                      <div className="space-y-1">
+                        <div className="text-xs font-semibold text-[#1D4ED8]">需要先确认一下</div>
+                        <p className="text-base font-medium text-[#0F172A]">
+                          {currentResult.clarification.question}
+                        </p>
+                        {currentResult.clarification.reason && (
+                          <p className="text-xs text-[#64748B] leading-relaxed">
+                            为什么要问：{currentResult.clarification.reason}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
+                    {currentResult.clarification.options.length > 0 && (
+                      <div className="flex flex-wrap gap-2">
+                        {currentResult.clarification.options.map((option) => (
+                          <button
+                            key={option}
+                            type="button"
+                            onClick={() => handleClarifyAnswer(option)}
+                            className="px-3 py-1.5 text-xs font-medium text-[#1D4ED8] bg-white border border-[#BFDBFE] hover:bg-[#DBEAFE] rounded-lg transition-colors text-left whitespace-normal cursor-pointer"
+                          >
+                            {option}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="text"
+                        value={clarifyInput}
+                        onChange={(e) => setClarifyInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && clarifyInput.trim()) {
+                            e.preventDefault();
+                            handleClarifyAnswer(clarifyInput);
+                          }
+                        }}
+                        placeholder="也可以自己输入补充说明，例如：近 30 天、按店铺拆分..."
+                        className="flex-1 px-3 py-2 text-sm text-[#0F172A] placeholder:text-[#94A3B8] bg-white border border-[#E2E8F0] rounded-lg focus:outline-none focus:border-[#2563EB]"
+                      />
+                      <button
+                        type="button"
+                        disabled={!clarifyInput.trim() || loadingQuery}
+                        onClick={() => handleClarifyAnswer(clarifyInput)}
+                        className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg disabled:opacity-45 transition-colors cursor-pointer"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        按此查询
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#DBEAFE]">
+                      <span className="text-[11px] text-[#64748B]">
+                        最多只确认这一次，回答后直接查数据。
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleClarifyAnswer('', true)}
+                        className="text-xs font-medium text-[#475569] underline hover:text-[#0F172A] cursor-pointer"
+                      >
+                        不用问，按你的理解直接查
+                      </button>
+                    </div>
+                  </section>
+                )}
+
               {/* Active Query Result */}
-              {!loadingQuery && currentResult && (
+              {!loadingQuery && currentResult && currentResult.status !== 'clarify' && (
                 <section className="space-y-5">
                   {/* Result Header Metadata Strip (Unboxed text with · separators) */}
                   <div className="flex flex-wrap items-center justify-between gap-4">
@@ -654,6 +769,16 @@ export default function App() {
                               : '模型安全策略已拒答'
                             : '查询执行失败'}
                         </span>
+                      )}
+                      {currentResult.clarifyHandling && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="inline-flex items-center gap-1 text-[#2563EB] max-w-[280px] truncate">
+                            {currentResult.clarifyHandling.skipped
+                              ? '已跳过反问，按默认理解查询'
+                              : `已确认：${currentResult.clarifyHandling.answer}`}
+                          </span>
+                        </>
                       )}
                       <span aria-hidden="true">·</span>
                       <span className="inline-flex items-center gap-1 font-mono tabular-nums">
@@ -736,6 +861,14 @@ export default function App() {
                     )}
                   </div>
 
+                  {currentResult.clarifyHandling && (
+                    <div className="border border-[#BFDBFE] rounded-lg bg-[#EFF6FF] p-3 text-xs text-[#1E40AF] leading-relaxed">
+                      {currentResult.clarifyHandling.skipped
+                        ? `你选择了不回答反问，系统按默认理解直接查询；采用的假设：${currentResult.trace.reasoning || '见下方推理过程'}`
+                        : `已按你的补充确认「${currentResult.clarifyHandling.answer}」直接查询。`}
+                    </div>
+                  )}
+
                   {/* Business Summary or Security Block Banner */}
                   {currentResult.status === 'success' ? (
                     !hasResultData ? (
@@ -808,7 +941,7 @@ export default function App() {
                   <ObservableTracePanel
                     trace={currentResult.trace}
                     finalSql={currentResult.finalSql}
-                    defaultOpen={currentResult.status !== 'success'}
+                    defaultOpen={currentResult.status !== 'success' || Boolean(currentResult.clarifyHandling?.skipped)}
                   />
                 </section>
               )}
