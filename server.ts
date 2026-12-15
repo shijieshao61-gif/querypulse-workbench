@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
-import type { DataSourceCreatePayload } from './src/types.ts';
+import type { ClarificationHandling, DataSourceCreatePayload } from './src/types.ts';
 import { previewTableSample, testAndIntrospectConnection } from './server/dbExecutor.ts';
 import { runTextToSqlPipeline, suggestCalibrationFromSchema } from './server/geminiSqlAgent.ts';
 import { validateReadOnlySql } from './server/sqlGuard.ts';
@@ -366,7 +366,20 @@ async function bootstrapServer() {
         return;
       }
 
-      const result = await runTextToSqlPipeline(ds, question);
+      const allowClarify = req.body?.allowClarify !== false;
+      const rawClarify = req.body?.clarify;
+      let clarify: ClarificationHandling | undefined;
+      if (rawClarify && typeof rawClarify === 'object' && typeof rawClarify.question === 'string') {
+        const asked = rawClarify.question.trim().slice(0, 300);
+        const answer =
+          typeof rawClarify.answer === 'string' ? rawClarify.answer.trim().slice(0, 500) : '';
+        const skipped = rawClarify.skipped === true;
+        if (asked && (skipped || answer)) {
+          clarify = { question: asked, ...(skipped ? { skipped: true } : { answer }) };
+        }
+      }
+
+      const result = await runTextToSqlPipeline(ds, question, { allowClarify, clarify });
       res.json({ result });
     } catch (err) {
       const msg = err instanceof Error ? err.message : '智能问数服务异常，请稍后重试。';
