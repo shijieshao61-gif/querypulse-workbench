@@ -106,6 +106,8 @@ export async function testAndIntrospectConnection(
       connectTimeout: 8000,
       decimalNumbers: true,
       dateStrings: true,
+      // MySQL 8 的 caching_sha2_password 在非 TLS 连接上需要取服务端公钥；本工具默认本地/内网使用
+      allowPublicKeyRetrieval: true,
     });
     try {
       const [rows] = await conn.query<mysql.RowDataPacket[]>(
@@ -231,6 +233,8 @@ export async function executeReadOnlySql(
       connectTimeout: 8000,
       decimalNumbers: true,
       dateStrings: true,
+      // MySQL 8 的 caching_sha2_password 在非 TLS 连接上需要取服务端公钥；本工具默认本地/内网使用
+      allowPublicKeyRetrieval: true,
     });
     try {
       // MySQL 8 服务端执行时限（毫秒，只作用于 SELECT）。比 mysql2 的 timeout（连接空闲超时）
