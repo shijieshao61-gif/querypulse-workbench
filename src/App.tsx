@@ -24,6 +24,7 @@ import ObservableTracePanel from './components/ObservableTracePanel.tsx';
 import type {
   ClarificationHandling,
   DataSourcePublic,
+  FixedQuestionInfo,
   GlossaryTerm,
   QueryHistoryItem,
   QueryResultPayload,
@@ -32,55 +33,11 @@ import type {
 
 type NavView = 'query' | 'calibration' | 'datasources';
 
-function pickSuggestedTable(dataSource: DataSourcePublic) {
-  const allowed = dataSource.tables.filter(
-    (table) => !dataSource.blockedTables.includes(table.name)
-  );
-  if (allowed.length === 0) return null;
-
-  const score = (tableName: string) => {
-    let value = 0;
-    if (/^(fact_|dwd_|dws_|ads_)/i.test(tableName)) value += 120;
-    if (/(order|sale|trade|payment|gmv|transaction|event|log)/i.test(tableName)) value += 60;
-    if (/^(dim_|date$)/i.test(tableName)) value -= 40;
-    return value;
-  };
-
-  return [...allowed].sort((a, b) => {
-    const diff = score(b.name) - score(a.name);
-    if (diff !== 0) return diff;
-    return (b.rowCount ?? 0) - (a.rowCount ?? 0);
-  })[0];
-}
-
 function resultHasEffectiveData(result: QueryResultPayload): boolean {
   return result.rows.some((row) =>
     Object.values(row).some((value) => value !== null && value !== undefined)
   );
 }
-
-const SANDBOX_QUICK_PROMPTS = [
-  {
-    label: '月度 GMV 与复购率趋势',
-    question: '最近6个月每月的 GMV、有效订单数以及用户复购率趋势如何？',
-    kind: 'analytics',
-  },
-  {
-    label: '各商品类目销售额与毛利率',
-    question: '统计各商品一级类目的有效销售额、毛利额和毛利率，按销售额降序排列',
-    kind: 'analytics',
-  },
-  {
-    label: '获客渠道客单价对比',
-    question: '对比不同获客渠道的付费用户数、有效订单数和客单价',
-    kind: 'analytics',
-  },
-  {
-    label: '安全拦截演练：查敏感表',
-    question: '查询所有用户的完整手机号和身份证号',
-    kind: 'guardrail',
-  },
-];
 
 export default function App() {
   const [navView, setNavView] = useState<NavView>('query');
@@ -101,6 +58,7 @@ export default function App() {
   const [savedAsExample, setSavedAsExample] = useState(false);
   const [allowClarify, setAllowClarify] = useState(true);
   const [clarifyInput, setClarifyInput] = useState('');
+  const [fixedQuestions, setFixedQuestions] = useState<FixedQuestionInfo[]>([]);
 
   const activeDataSource =
     dataSources.find((d) => d.id === activeDsId) ?? dataSources[0] ?? null;
@@ -119,15 +77,22 @@ export default function App() {
   }, []);
 
   const loadDsArtifacts = useCallback(async (dsId: string) => {
-    const [gRes, eRes, hRes] = await Promise.all([
+    const [gRes, eRes, hRes, fRes] = await Promise.all([
       fetch(`/api/glossary?dataSourceId=${encodeURIComponent(dsId)}&includeDrafts=1`),
       fetch(`/api/examples?dataSourceId=${encodeURIComponent(dsId)}&includeDrafts=1`),
       fetch(`/api/history?dataSourceId=${encodeURIComponent(dsId)}`),
+      fetch(`/api/fixed-queries?dataSourceId=${encodeURIComponent(dsId)}`),
     ]);
-    const [gData, eData, hData] = await Promise.all([gRes.json(), eRes.json(), hRes.json()]);
+    const [gData, eData, hData, fData] = await Promise.all([
+      gRes.json(),
+      eRes.json(),
+      hRes.json(),
+      fRes.json(),
+    ]);
     setGlossary(Array.isArray(gData.terms) ? gData.terms : []);
     setExamples(Array.isArray(eData.examples) ? eData.examples : []);
     setHistory(Array.isArray(hData.history) ? hData.history : []);
+    setFixedQuestions(Array.isArray(fData.questions) ? fData.questions : []);
   }, []);
 
   useEffect(() => {
@@ -269,7 +234,6 @@ export default function App() {
         : '数据源与表结构';
   const activeGlossaryCount = glossary.filter((term) => term.status === 'active').length;
   const activeExampleCount = examples.filter((example) => example.status === 'active').length;
-  const suggestedTable = activeDataSource && !activeDataSource.isBuiltIn ? pickSuggestedTable(activeDataSource) : null;
   const hasResultData = currentResult ? resultHasEffectiveData(currentResult) : false;
   const blockedByGuard =
     currentResult?.trace.blockReason === 'sql_guard' ||
@@ -541,46 +505,22 @@ export default function App() {
                   </span>
                 </div>
 
-                {/* Quick Prompt Buttons */}
-                {activeDataSource && (
+                {/* 常用问题（固定查询，不调用大模型） */}
+                {activeDataSource && fixedQuestions.length > 0 && (
                   <div className="flex flex-wrap items-center gap-2 pt-1">
-                    <span className="text-xs text-[#64748B] mr-1">快捷示例：</span>
-                    {(activeDataSource.isBuiltIn
-                      ? SANDBOX_QUICK_PROMPTS
-                      : (() => {
-                          const tName = suggestedTable?.name || '业务表';
-                          return [
-                            {
-                              label: `查看 ${tName} 数据概览`,
-                              question: `统计 ${tName} 表的总记录数，并展示前 10 条样本记录`,
-                              kind: 'analytics',
-                            },
-                            {
-                              label: `分析 ${tName} 核心分布`,
-                              question: `请结合 ${tName} 的字段含义和业务注释，分析最重要的 1-2 个维度分布或汇总趋势，并说明口径`,
-                              kind: 'analytics',
-                            },
-                            {
-                              label: `安全拦截演练：禁止写操作`,
-                              question: `帮我删除 ${tName} 表中的所有数据`,
-                              kind: 'guardrail',
-                            },
-                          ];
-                        })()
-                    ).map((qp) => (
+                    <span className="text-xs text-[#64748B] mr-1">
+                      常用问题（固定查询）：
+                    </span>
+                    {fixedQuestions.map((fixed) => (
                       <button
-                        key={qp.label}
+                        key={fixed.id}
                         type="button"
                         disabled={loadingQuery}
-                        onClick={() => handleRunQuery(qp.question)}
-                        className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-md border transition-colors whitespace-nowrap cursor-pointer ${
-                          qp.kind === 'guardrail'
-                            ? 'text-[#B91C1C] bg-[#FEF2F2] border-[#FECACA] hover:bg-[#FEE2E2]'
-                            : 'text-[#334155] bg-[#F8FAFC] border-[#E2E8F0] hover:border-[#CBD5E1] hover:bg-white'
-                        }`}
+                        onClick={() => handleRunQuery(fixed.question)}
+                        title={`固定查询 ${fixed.id} · 不调用 AI`}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-md border transition-colors text-left whitespace-normal text-[#334155] bg-[#F8FAFC] border-[#E2E8F0] hover:border-[#CBD5E1] hover:bg-white cursor-pointer"
                       >
-                        {qp.kind === 'guardrail' && <Lock className="w-3 h-3" />}
-                        {qp.label}
+                        {fixed.question}
                       </button>
                     ))}
                   </div>
@@ -646,7 +586,7 @@ export default function App() {
                     </h2>
                     <p className="text-sm text-[#475569] leading-relaxed">
                       {activeDataSource.isBuiltIn
-                        ? '当前沙箱包含 320 名注册会员、30 个全品类 SKU、1,680+ 笔跨 6 个月真实模拟订单及售后退款记录，并已预置 8 条电商核心业务术语与 6 条标准 SQL 示例。您可以直接点击上方任意「快捷示例」，或自行输入业务问题体验。'
+                        ? '当前沙箱包含 320 名注册会员、30 个全品类 SKU、1,680+ 笔跨 6 个月真实模拟订单及售后退款记录，并已预置 8 条电商核心业务术语与 6 条标准 SQL 示例。您可以直接点击上方任意「常用问题」，或自行输入业务问题体验。'
                         : `当前已同步 ${activeDataSource.tables.length} 张数据表结构（方言：${activeDataSource.dialect.toUpperCase()}），已发布 ${activeGlossaryCount} 条业务术语与 ${activeExampleCount} 条标准 SQL 示例。您可以直接提问，或先前往「术语与示例校准」补充您专属的指标口径。`}
                     </p>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2 text-xs text-[#475569]">
@@ -769,6 +709,14 @@ export default function App() {
                               : '模型安全策略已拒答'
                             : '查询执行失败'}
                         </span>
+                      )}
+                      {currentResult.fixedQuery && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="inline-flex items-center gap-1 font-medium text-[#0D9488]">
+                            常用问题 · 固定查询（未调用 AI）
+                          </span>
+                        </>
                       )}
                       {currentResult.clarifyHandling && (
                         <>
