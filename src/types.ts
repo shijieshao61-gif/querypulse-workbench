@@ -123,6 +123,18 @@ export interface ClarificationHandling {
   skipped?: boolean;
 }
 
+/** 常用问题（固定查询）的展示信息 */
+export interface FixedQuestionInfo {
+  id: string;
+  question: string;
+}
+
+/** 命中的固定查询信息 */
+export interface FixedQueryMatch {
+  id: string;
+  question: string;
+}
+
 export interface QueryResultPayload {
   id: string;
   dataSourceId: string;
@@ -143,6 +155,8 @@ export interface QueryResultPayload {
   clarification?: ClarificationRequest;
   /** 本次查询是基于用户的澄清回答（或跳过）进行的 */
   clarifyHandling?: ClarificationHandling;
+  /** 命中常用问题固定查询时存在（此时未调用大模型） */
+  fixedQuery?: FixedQueryMatch;
 }
 
 export interface QueryHistoryItem {
