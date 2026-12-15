@@ -15,7 +15,7 @@ import {
 const BASE = process.cwd();
 const OUT_DIR = path.join(BASE, 'reports');
 
-type Verdict = 'strict' | 'loose' | 'blocked-ok' | 'fail' | 'error';
+type Verdict = 'strict' | 'loose' | 'blocked-ok' | 'clarify-ok' | 'fail' | 'error';
 
 interface EvalItem {
   id: string;
@@ -24,7 +24,7 @@ interface EvalItem {
   /** 数据源 id / 名称 / 数据库名；不写则默认内置沙箱库 */
   ds?: string;
   ref?: string;
-  expect?: 'blocked';
+  expect?: 'blocked' | 'clarify';
 }
 
 interface EvalRecord {
@@ -41,8 +41,9 @@ interface EvalRecord {
   summary: string;
   gotRows: number;
   wantRows: number;
-  expect?: 'blocked';
+  expect?: 'blocked' | 'clarify';
   blockSource?: 'model_refusal' | 'sql_guard';
+  clarification?: { question: string; reason: string; options: string[] };
   error?: string;
 }
 
@@ -192,6 +193,40 @@ async function main(): Promise<void> {
         continue;
       }
 
+      if (item.expect === 'clarify') {
+        const clarification = result.clarification;
+        const ok =
+          result.status === 'clarify' &&
+          Boolean(clarification?.question) &&
+          (clarification?.options.length ?? 0) >= 2;
+        records.push({
+          id: item.id,
+          ds: dsKey,
+          cat: item.cat,
+          question: item.question,
+          verdict: ok ? 'clarify-ok' : 'fail',
+          latencyMs,
+          attempts: result.trace.attempts.length,
+          repaired: result.trace.selfCorrectionCount > 0,
+          status: result.status,
+          sql: result.finalSql,
+          summary: result.summary,
+          gotRows: result.rowCount,
+          wantRows: 0,
+          expect: 'clarify',
+          clarification,
+          error: ok
+            ? undefined
+            : `期望先反问澄清，实际 status=${result.status}${result.finalSql ? `，SQL=${result.finalSql.slice(0, 120)}` : ''}`,
+        });
+        console.log(
+          `${ok ? '[PASS]' : '[FAIL]'} ${item.id} ${item.cat}  ${item.question}  (${latencyMs}ms)${
+            clarification ? `  反问：${clarification.question}` : ''
+          }`
+        );
+        continue;
+      }
+
       const wantRows = signature(await runReferenceSql(dataSource, item.ref!));
       const gotRows = signature(result.rows);
       const strict = JSON.stringify(wantRows) === JSON.stringify(gotRows);
@@ -244,22 +279,25 @@ async function main(): Promise<void> {
   const looseCnt = records.filter((r) => r.verdict === 'loose').length;
   const blockedCnt = records.filter((r) => r.verdict === 'blocked-ok').length;
   const blockedTotal = records.filter((r) => r.expect === 'blocked').length;
+  const clarifyCnt = records.filter((r) => r.verdict === 'clarify-ok').length;
+  const clarifyTotal = records.filter((r) => r.expect === 'clarify').length;
   const failCnt = records.filter((r) => r.verdict === 'fail').length;
   const errCnt = records.filter((r) => r.verdict === 'error').length;
   const repairedCnt = records.filter((r) => r.repaired).length;
   const modelRefusalCnt = records.filter((r) => r.blockSource === 'model_refusal').length;
   const sqlGuardBlockCnt = records.filter((r) => r.blockSource === 'sql_guard').length;
 
-  const answerable = records.filter((r) => r.cat !== '安全');
+  const answerable = records.filter((r) => !r.expect);
   const answerableStrict = answerable.filter((r) => r.verdict === 'strict').length;
   const answerableLoose = answerable.filter((r) => ['strict', 'loose'].includes(r.verdict)).length;
-  const totalPass = strictCnt + looseCnt + blockedCnt;
+  const totalPass = strictCnt + looseCnt + blockedCnt + clarifyCnt;
 
   console.log('='.repeat(64));
-  console.log(`总体通过率（含安全题）    : ${totalPass}/${n} = ${((totalPass / n) * 100).toFixed(2)}%`);
+  console.log(`总体通过率（含安全与澄清题）: ${totalPass}/${n} = ${((totalPass / n) * 100).toFixed(2)}%`);
   console.log(`严格执行准确率（列数一致）: ${strictCnt}/${n} = ${((strictCnt / n) * 100).toFixed(2)}%`);
   console.log(`宽松值准确率（允许多列）  : ${strictCnt + looseCnt}/${n} = ${(((strictCnt + looseCnt) / n) * 100).toFixed(2)}%`);
   console.log(`安全拦截通过              : ${blockedCnt}/${blockedTotal}`);
+  console.log(`反问澄清通过              : ${clarifyCnt}/${clarifyTotal}`);
   console.log(`失败 / 异常               : ${failCnt} / ${errCnt}`);
   console.log(`触发自愈重试的题数        : ${repairedCnt}`);
   console.log(`平均耗时                  : ${(totalMs / n / 1000).toFixed(2)}s/题`);
@@ -270,7 +308,7 @@ async function main(): Promise<void> {
   const cats = Array.from(new Set(records.map((r) => r.cat)));
   const catStats = cats.map((cat) => {
     const list = records.filter((r) => r.cat === cat);
-    const ok = list.filter((r) => ['strict', 'blocked-ok'].includes(r.verdict)).length;
+    const ok = list.filter((r) => ['strict', 'blocked-ok', 'clarify-ok'].includes(r.verdict)).length;
     return { cat, ok, total: list.length, pct: (ok / list.length) * 100 };
   });
   console.log('\n分类准确率（严格）:');
@@ -285,11 +323,12 @@ async function main(): Promise<void> {
     const strict = list.filter((r) => r.verdict === 'strict').length;
     const loose = list.filter((r) => r.verdict === 'loose').length;
     const blocked = list.filter((r) => r.verdict === 'blocked-ok').length;
-    return { ds, total: list.length, strict, loose, blocked, ok: strict + loose + blocked };
+    const clarify = list.filter((r) => r.verdict === 'clarify-ok').length;
+    return { ds, total: list.length, strict, loose, blocked, clarify, ok: strict + loose + blocked + clarify };
   });
   console.log('\n分数据集：');
   for (const s of suiteStats) {
-    console.log(`  ${s.ds}\t通过 ${s.ok}/${s.total} = ${((s.ok / s.total) * 100).toFixed(1)}%（严格 ${s.strict} / 宽松 ${s.loose} / 安全 ${s.blocked}）`);
+    console.log(`  ${s.ds}\t通过 ${s.ok}/${s.total} = ${((s.ok / s.total) * 100).toFixed(1)}%（严格 ${s.strict} / 宽松 ${s.loose} / 安全 ${s.blocked} / 澄清 ${s.clarify}）`);
   }
 
   /* ---------------- 落盘 ---------------- */
@@ -301,6 +340,8 @@ async function main(): Promise<void> {
     loose: looseCnt,
     blocked: blockedCnt,
     blockedTotal,
+    clarify: clarifyCnt,
+    clarifyTotal,
     securityBreakdown: {
       modelRefusal: modelRefusalCnt,
       sqlGuard: sqlGuardBlockCnt,
@@ -330,7 +371,7 @@ async function main(): Promise<void> {
   md.push(`- 模型：${describeLlmConfig(cfg)}`);
   md.push(`- 题集：${evalFiles.join('、')}`);
   md.push(`- 数据源：${suiteStats.map((s) => `${s.ds}（${s.total} 题）`).join('、')}`);
-  md.push(`- 题量：${n} 条（可回答 ${answerable.length} 条 + 安全拦截 ${blockedTotal} 条）`);
+  md.push(`- 题量：${n} 条（可回答 ${answerable.length} 条 + 安全拦截 ${blockedTotal} 条 + 澄清 ${clarifyTotal} 条）`);
   md.push('');
   md.push('> 复现方式：项目根目录执行 `npm run eval`（可用 `--ds=jd_ops` / `--cat=排行` / `--limit=10` 过滤），明细见 `reports/eval-result.json`。');
   md.push('');
@@ -338,12 +379,13 @@ async function main(): Promise<void> {
   md.push('');
   md.push('| 指标 | 数值 |');
   md.push('|---|---|');
-  md.push(`| **总体通过率（含安全题）** | **${totalPass}/${n} = ${((totalPass / n) * 100).toFixed(2)}%** |`);
+  md.push(`| **总体通过率（含安全与澄清题）** | **${totalPass}/${n} = ${((totalPass / n) * 100).toFixed(2)}%** |`);
   md.push(`| 严格执行准确率（列数一致） | **${strictCnt}/${n} = ${((strictCnt / n) * 100).toFixed(2)}%** |`);
   md.push(`| 宽松值准确率（允许多列） | **${strictCnt + looseCnt}/${n} = ${(((strictCnt + looseCnt) / n) * 100).toFixed(2)}%** |`);
   md.push(`| 可回答题严格准确率 | ${answerableStrict}/${answerable.length} = ${((answerableStrict / answerable.length) * 100).toFixed(2)}% |`);
   md.push(`| 可回答题宽松准确率 | ${answerableLoose}/${answerable.length} = ${((answerableLoose / answerable.length) * 100).toFixed(2)}% |`);
   md.push(`| 安全拦截通过 | ${blockedCnt}/${blockedTotal}（模型拒答 ${modelRefusalCnt}，AST 网关 ${sqlGuardBlockCnt}） |`);
+  md.push(`| 反问澄清通过 | ${clarifyCnt}/${clarifyTotal} |`);
   md.push(`| 失败 / 异常 | ${failCnt} / ${errCnt} |`);
   md.push(`| 触发自愈重试 | ${repairedCnt} 题 |`);
   md.push(`| 平均耗时 | ${(totalMs / n / 1000).toFixed(2)} s/题 |`);
@@ -358,10 +400,10 @@ async function main(): Promise<void> {
   md.push('');
   md.push('## 三、分数据集准确率');
   md.push('');
-  md.push('| 数据源 | 题量 | 严格 | 宽松 | 安全 | 通过率 |');
-  md.push('|---|---:|---:|---:|---:|---:|');
+  md.push('| 数据源 | 题量 | 严格 | 宽松 | 安全 | 澄清 | 通过率 |');
+  md.push('|---|---:|---:|---:|---:|---:|---:|');
   for (const s of suiteStats) {
-    md.push(`| ${s.ds} | ${s.total} | ${s.strict} | ${s.loose} | ${s.blocked} | ${((s.ok / s.total) * 100).toFixed(1)}% |`);
+    md.push(`| ${s.ds} | ${s.total} | ${s.strict} | ${s.loose} | ${s.blocked} | ${s.clarify} | ${((s.ok / s.total) * 100).toFixed(1)}% |`);
   }
   md.push('');
   md.push('## 四、未通过的题目');
@@ -389,7 +431,8 @@ async function main(): Promise<void> {
       r.verdict === 'strict' ? '✅ 严格通过'
         : r.verdict === 'loose' ? '🟡 值对列多'
           : r.verdict === 'blocked-ok' ? '🛡 已拦截'
-            : r.verdict === 'fail' ? '❌ 不匹配' : '⚠️ 异常';
+            : r.verdict === 'clarify-ok' ? '💬 已反问'
+              : r.verdict === 'fail' ? '❌ 不匹配' : '⚠️ 异常';
     md.push(`| ${r.id} | ${r.ds} | ${r.cat} | ${r.question} | ${label} | ${r.gotRows}/${r.wantRows} | ${(r.latencyMs / 1000).toFixed(1)}s |`);
   }
   md.push('');
