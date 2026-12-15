@@ -1,0 +1,5 @@
+{"id": "A01", "ds": "ecom_ops", "cat": "澄清", "question": "帮我看看销售额", "expect": "clarify"}
+{"id": "A02", "ds": "ecom_ops", "cat": "澄清", "question": "转化率是多少", "expect": "clarify"}
+{"id": "A03", "ds": "ecom_ops", "cat": "澄清", "question": "京东店铺的数据", "expect": "clarify"}
+{"id": "A04", "ds": "sandbox-ecommerce", "cat": "澄清", "question": "卖得怎么样", "expect": "clarify"}
+{"id": "A05", "ds": "jd_ops", "cat": "澄清", "question": "退款金额是多少", "expect": "clarify"}
