@@ -244,18 +244,13 @@ export default function CalibrationWorkspace({
     await onRefresh();
   };
 
-  const publishedGlossaryCount = glossary.filter((term) => term.status === 'active').length;
-  const pendingGlossaryCount = glossary.length - publishedGlossaryCount;
-  const publishedExampleCount = examples.filter((example) => example.status === 'active').length;
-  const pendingExampleCount = examples.length - publishedExampleCount;
-
   return (
     <div className="max-w-5xl mx-auto px-6 py-8 space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#E2E8F0] pb-5">
         <div>
           <h1 className="text-xl font-semibold text-[#0F172A]">术语与标准 SQL 校准知识库</h1>
           <p className="mt-1 text-sm text-[#475569]">
-            当前作用域：{dataSourceName} · 只有「已发布」内容才会参与问数检索；推荐或收藏的内容先进入待审核区。
+            {dataSourceName} · 仅「已发布」内容参与问数检索，推荐与收藏先进入待审核。
           </p>
         </div>
 
@@ -270,7 +265,7 @@ export default function CalibrationWorkspace({
                   : 'text-[#64748B] hover:text-[#0F172A]'
               }`}
             >
-              业务术语库 ({publishedGlossaryCount} 已发布{pendingGlossaryCount > 0 ? ` · ${pendingGlossaryCount} 待审核` : ''})
+              业务术语 ({glossary.length})
             </button>
             <button
               type="button"
@@ -281,7 +276,7 @@ export default function CalibrationWorkspace({
                   : 'text-[#64748B] hover:text-[#0F172A]'
               }`}
             >
-              标准 SQL 示例 ({publishedExampleCount} 已发布{pendingExampleCount > 0 ? ` · ${pendingExampleCount} 待审核` : ''})
+              标准 SQL 示例 ({examples.length})
             </button>
           </div>
 
@@ -304,10 +299,6 @@ export default function CalibrationWorkspace({
             {subTab === 'glossary' ? '新增业务术语' : '新增标准 SQL'}
           </button>
         </div>
-      </div>
-
-      <div className="rounded-lg border border-[#BFDBFE] bg-[#EFF6FF]/60 px-4 py-3 text-xs text-[#1E40AF] leading-relaxed">
-        治理流程：AI 推荐或问数收藏 → 待审核 → 人工确认并发布 → 才参与后续问数检索。草稿和撤回内容不会影响线上口径。
       </div>
 
       {suggestError && (
