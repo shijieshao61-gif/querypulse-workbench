@@ -2,6 +2,8 @@ import { Type } from '@google/genai';
 import type {
   ChartConfig,
   ChartType,
+  ClarificationHandling,
+  ClarificationRequest,
   DbDialect,
   QueryResultPayload,
   SqlAttemptTrace,
@@ -16,6 +18,7 @@ import {
 import { type CalibrationContext, retrieveCalibrationContext } from './ragEngine.ts';
 import { validateReadOnlySql } from './sqlGuard.ts';
 import { generateJsonContent, generateTextContent, resolveLlmConfig } from './llmClient.ts';
+import { buildClarifyPromptBlock, normalizeClarification } from './clarify.ts';
 import { buildNoDataSummary, countEffectiveRepairs, hasEffectiveData, isBlankResult } from './querySignals.ts';
 
 function dialectLabel(dialect: DbDialect): string {
@@ -42,10 +45,22 @@ function quoteIdent(name: string, dialect: DbDialect): string {
 
 const TIME_COLUMN_PATTERN = /(_at|_date|_time|_dt)$/i;
 
-/** 兜底探测：读授权表里最像「时间字段」的列，拿到数据真实覆盖的时间范围（失败则静默返回 null） */
+/** 把日期或数字转成可比较的时间戳；解析不了就当作最早 */
+function toComparableTime(value: unknown): number {
+  if (typeof value === 'number') return value;
+  const text = String(value ?? '').trim();
+  const parsed = Date.parse(text.replace(' ', 'T'));
+  if (!Number.isNaN(parsed)) return parsed;
+  const num = Number(text);
+  return Number.isNaN(num) ? Number.NEGATIVE_INFINITY : num;
+}
+
+/** 兜底探测：读授权表里最像「时间字段」的列，选出数据最新日期最大的那个范围（失败则静默返回 null） */
 async function probeTimeRange(dataSource: DataSourceRecord): Promise<string | null> {
+  const blocked = new Set(dataSource.blockedTables.map((t) => t.toLowerCase()));
   const candidates: Array<{ table: string; column: string }> = [];
   for (const table of dataSource.tables) {
+    if (blocked.has(table.name.toLowerCase())) continue;
     for (const column of table.columns) {
       if (TIME_COLUMN_PATTERN.test(column.name)) {
         candidates.push({ table: table.name, column: column.name });
@@ -53,7 +68,8 @@ async function probeTimeRange(dataSource: DataSourceRecord): Promise<string | nu
     }
   }
 
-  for (const target of candidates.slice(0, 4)) {
+  const ranges: Array<{ label: string; latest: number }> = [];
+  for (const target of candidates.slice(0, 10)) {
     try {
       const sql = `SELECT MIN(${quoteIdent(target.column, dataSource.dialect)}) AS min_v, MAX(${quoteIdent(
         target.column,
@@ -64,13 +80,19 @@ async function probeTimeRange(dataSource: DataSourceRecord): Promise<string | nu
       const min = row?.min_v;
       const max = row?.max_v;
       if (min !== null && min !== undefined && max !== null && max !== undefined) {
-        return `${target.table}.${target.column} 覆盖 ${String(min)} ~ ${String(max)}`;
+        ranges.push({
+          label: `${target.table}.${target.column} 覆盖 ${String(min)} ~ ${String(max)}`,
+          latest: toComparableTime(max),
+        });
       }
     } catch {
       // 该列不支持 MIN/MAX（如非文本时间类型），换下一个候选
     }
   }
-  return null;
+  if (ranges.length === 0) return null;
+  // 取“最新日期最大”的那一列作为数据时间范围，避免被活动表 / 商品上架日期等次要时间列带偏
+  ranges.sort((a, b) => b.latest - a.latest);
+  return ranges[0].label;
 }
 
 function buildSchemaPrompt(ctx: CalibrationContext, dataRange?: string | null): string {
@@ -129,13 +151,17 @@ interface GeneratedSqlPlan {
   chartType: ChartType;
   chartConfig: ChartConfig;
   cannotAnswerReason?: string;
+  /** 需要先向用户反问确认时存在 */
+  clarification?: ClarificationRequest;
 }
 
 async function generateSqlPlan(
   dialect: DbDialect,
   question: string,
   schemaContext: string,
-  repairContext?: { failedSql: string; errorMessage: string }
+  repairContext?: { failedSql: string; errorMessage: string },
+  clarifyPrompt?: string,
+  allowClarify = true
 ): Promise<GeneratedSqlPlan> {
   const dialectName = dialectLabel(dialect);
   const dialectTips =
@@ -144,6 +170,19 @@ async function generateSqlPlan(
       : dialect === 'postgresql'
         ? `日期格式化请使用 TO_CHAR(col::timestamp, 'YYYY-MM')；避免整数除法截断可乘以 100.0 或 ::numeric；字段别名带中文建议用双引号。`
         : `日期格式化请使用 DATE_FORMAT(col, '%Y-%m')；除法防零使用 NULLIF(..., 0)；标识符可使用反引号。`;
+
+  const clarifyRule = allowClarify
+    ? `13. **反问澄清（最多一轮，宁可少问）**：只有当用户的提问存在关键歧义、不确认就可能明显算错时，才先反问确认，而不是硬猜。以下情况应当反问：
+   - 时间段没说清：例如「帮我看看销售额」「转化率是多少」这类问题完全没说统计时间，而数据时间范围也不能唯一确定（如果问题本身是「整体 / 全部 / 一共有多少」或问 SKU 数、店铺数这类静态数量，则不需要确认时间）
+   - 指标口径有歧义：例如「销售额」可能是含退款的 GMV，也可能是扣除退款后的净额；「转化率」可能是成交转化率或加购转化率
+   - 对象 / 名称对不上唯一：例如说「京东店」但库里有 2 家京东店铺，或者名称找不到
+   - 问题太短太模糊：例如「卖得怎么样」「看看数据」，不知道想看什么指标
+   - 当前库缺少所需的数据、表或字段：例如问「退款金额」但当前库没有退款表 / 退款字段，这时不要自行用负 GMV 等替代口径，先反问确认
+   能从 Schema、术语口径、可用数据时间范围合理确定的，就直接查，不要反问。
+   反问时：needClarification=true，clarifyQuestion=一句简短中文问句，clarifyReason=为什么问（简短中文），clarifyOptions=2~4 个可直接点击的简短候选答案（不要带编号），sql 置为空字符串。
+   正常查询时：needClarification=false，正常输出 sql。
+   如果用户已经补充了回答、或选择了不回答、或系统关闭了反问：不要再反问，直接生成 SQL（确实无法回答时才用 cannotAnswerReason）。`
+    : `13. 本次不要反问澄清：needClarification 必须为 false，直接输出 sql；如有关键不确定，请采用合理默认并在 reasoning 中说明假设。`;
 
   const systemInstruction = `你是一位资深的数据分析与 ${dialectName} Text-to-SQL 专家。
 请严格根据提供的「授权数据库 Schema」、「召回的业务术语口径」和「标准 SQL 示例」回答业务人员的提问。
@@ -169,7 +208,8 @@ async function generateSqlPlan(
    - 「A 和 B 对比」（同一维度的两个取值，如两个活动、两个店铺、两个品类）：每行一个取值，返回该取值及其指标，不要合并成一行。
 10. 输出时间列时优先使用维度表里已有的字段（如 dim_date.year / dim_date.month，月份用 1-12 的整数），不要自行格式化成字符串；只有当数据表里只有完整日期 / 时间戳字段时，才格式化成 'YYYY-MM' 这类字符串。
 11. **多事实表 / 目标表必须先聚合到同一粒度再连接**：把订单、流量、退款等多张事实表写在同一条 SQL 里时，必须先在各自的 CTE / 子查询里按公共维度（如 date_key、shop_id）聚合，再按该维度 JOIN；事实明细表与目标表（如 dim_target，月粒度）连接时，也必须先把明细 SUM 聚合到「年+月」或「年+季度」粒度，再与目标表按年+月 JOIN。禁止把明细行直接与目标表或另一张事实表 JOIN，否则目标值 / 指标会按对方行数被成倍放大（fan-out），算出的达成率会偏小数个数量级。
-12. **缺少目标数据时不要硬算「达成率」**：如果问题要求「目标值 / 达成率 / 完成率 / 剩余日均」等必须有目标表（如 dim_target）才能计算的指标，而授权 Schema 里没有目标表或目标字段，必须在 cannotAnswerReason 中明确说明「授权数据库缺少目标数据，无法计算」，并把 sql 置为空字符串；禁止用占比、排名、同比等其他指标冒充达成率。`;
+12. **缺少目标数据时不要硬算「达成率」**：如果问题要求「目标值 / 达成率 / 完成率 / 剩余日均」等必须有目标表（如 dim_target）才能计算的指标，而授权 Schema 里没有目标表或目标字段，必须在 cannotAnswerReason 中明确说明「授权数据库缺少目标数据，无法计算」，并把 sql 置为空字符串；禁止用占比、排名、同比等其他指标冒充达成率。
+${clarifyRule}`;
 
   const userPrompt = repairContext
     ? `${schemaContext}
@@ -184,11 +224,11 @@ ${repairContext.failedSql}
 数据库或校验报错信息：
 ${repairContext.errorMessage}
 
-请分析报错原因并输出修复后的正确 ${dialectName} 只读 SELECT SQL。`
+请分析报错原因并输出修复后的正确 ${dialectName} 只读 SELECT SQL。${clarifyPrompt ?? ''}`
     : `${schemaContext}
 
 === 用户提问 ===
-${question}`;
+${question}${clarifyPrompt ?? ''}`;
 
   const rawText = await generateJsonContent({
     systemInstruction,
@@ -229,6 +269,25 @@ ${question}`;
           type: Type.STRING,
           description: 'Non-empty Chinese reason only if query violates safety rules or is impossible.',
         },
+        needClarification: {
+          type: Type.BOOLEAN,
+          description:
+            'True only when you must ask the user a clarifying question before writing SQL; otherwise false.',
+        },
+        clarifyQuestion: {
+          type: Type.STRING,
+          description: 'Short Chinese clarifying question (only when needClarification=true).',
+        },
+        clarifyReason: {
+          type: Type.STRING,
+          description: 'Short Chinese reason explaining why you need to ask (only when needClarification=true).',
+        },
+        clarifyOptions: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description:
+            '2-4 short clickable candidate answers without numbering (only when needClarification=true).',
+        },
       },
       required: ['sql', 'reasoning', 'chartType', 'xKey', 'yKeys', 'chartTitle'],
     },
@@ -242,7 +301,13 @@ ${question}`;
     chartTitle?: string;
     valueUnit?: string;
     cannotAnswerReason?: string;
+    needClarification?: unknown;
+    clarifyQuestion?: unknown;
+    clarifyReason?: unknown;
+    clarifyOptions?: unknown;
   };
+
+  const clarification = allowClarify ? normalizeClarification(parsed) : null;
 
   const validCharts: ChartType[] = ['bar', 'line', 'pie', 'kpi', 'table'];
   const chartType: ChartType = validCharts.includes(parsed.chartType as ChartType)
@@ -260,6 +325,7 @@ ${question}`;
       valueUnit: parsed.valueUnit?.trim() || undefined,
     },
     cannotAnswerReason: parsed.cannotAnswerReason?.trim() || undefined,
+    ...(clarification ? { clarification } : {}),
   };
 }
 
@@ -290,15 +356,27 @@ ${JSON.stringify(sampleRows)}`,
   }
 }
 
+export interface TextToSqlPipelineOptions {
+  saveHistory?: boolean;
+  /** 是否允许在提问不明确时先反问（默认 true） */
+  allowClarify?: boolean;
+  /** 用户对上一轮反问的回答或“不用问直接查”的选择 */
+  clarify?: ClarificationHandling;
+}
+
 export async function runTextToSqlPipeline(
   dataSource: DataSourceRecord,
   question: string,
-  options: { saveHistory?: boolean } = {}
+  options: TextToSqlPipelineOptions = {}
 ): Promise<QueryResultPayload> {
   const startedAt = Date.now();
   const queryId = `q-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   // 提前解析模型配置：缺少 Key 时直接抛出可读的错误提示
   resolveLlmConfig();
+
+  const allowClarify = options.allowClarify !== false;
+  const canClarify = allowClarify && !options.clarify;
+  const clarifyPrompt = buildClarifyPromptBlock(options.clarify, allowClarify);
 
   const [glossary, examples] = await Promise.all([
     listGlossaryTerms(dataSource.id),
@@ -336,9 +414,40 @@ export async function runTextToSqlPipeline(
       dataSource.dialect,
       question,
       schemaPrompt,
-      repairContext
+      repairContext,
+      clarifyPrompt,
+      canClarify
     );
     currentPlan = plan;
+
+    // 模型判断问题不明确：先反问用户，不执行 SQL，也不写历史记录
+    if (plan.clarification && canClarify && attemptIdx === 1) {
+      return {
+        id: queryId,
+        dataSourceId: dataSource.id,
+        question,
+        status: 'clarify',
+        finalSql: '',
+        columns: [],
+        rows: [],
+        rowCount: 0,
+        truncated: false,
+        chartType: 'table',
+        chartConfig: { xKey: '', yKeys: [], title: question },
+        summary: '',
+        clarification: plan.clarification,
+        trace: {
+          retrieval: retrievalCtx.trace,
+          reasoning: plan.reasoning,
+          attempts: [],
+          selfCorrectionCount: 0,
+          securityStatus: 'passed',
+          securityDetail: '等待用户确认口径',
+          totalDurationMs: Date.now() - startedAt,
+        },
+        createdAt: new Date().toISOString(),
+      };
+    }
 
     if (plan.cannotAnswerReason && !plan.sql) {
       securityStatus = 'blocked';
@@ -539,6 +648,7 @@ export async function runTextToSqlPipeline(
       totalDurationMs: Date.now() - startedAt,
     },
     createdAt: new Date().toISOString(),
+    ...(options.clarify ? { clarifyHandling: options.clarify } : {}),
   };
 
   if (options.saveHistory !== false) {
