@@ -9,6 +9,7 @@ import {
   isBlankResult,
   normalizeSqlForComparison,
 } from '../server/querySignals.ts';
+import { buildClarifyPromptBlock, normalizeClarification } from '../server/clarify.ts';
 
 let passed = 0;
 const failures: string[] = [];
@@ -185,6 +186,56 @@ test('SQL 归一化忽略注释、空白与末尾分号', () => {
     normalizeSqlForComparison('SELECT  a\nFROM t; -- note'),
     normalizeSqlForComparison('select a from t')
   );
+});
+
+console.log('\n[4] 反问澄清');
+
+test('只有明确要反问且带问句时才生成澄清', () => {
+  assert.equal(
+    normalizeClarification({ needClarification: false, clarifyQuestion: '您指哪段时间？' }),
+    null
+  );
+  assert.equal(normalizeClarification({ needClarification: true, clarifyQuestion: '  ' }), null);
+  const c = normalizeClarification({
+    needClarification: true,
+    clarifyQuestion: ' 您指哪个时间段？ ',
+    clarifyReason: ' 时间范围不明确 ',
+    clarifyOptions: ['近7天', '本月'],
+  });
+  assert.equal(c?.question, '您指哪个时间段？');
+  assert.equal(c?.reason, '时间范围不明确');
+  assert.deepEqual(c?.options, ['近7天', '本月']);
+});
+
+test('反问选项去重、去空、最多 4 个并截断', () => {
+  const c = normalizeClarification({
+    needClarification: true,
+    clarifyQuestion: 'q',
+    clarifyOptions: ['A', ' A ', '', 'B', 'C', 'x'.repeat(100), 'D', 'E', 123],
+  });
+  assert.equal(c?.options.length, 4);
+  assert.deepEqual(c?.options.slice(0, 3), ['A', 'B', 'C']);
+  assert.equal(c?.options[3].length, 60);
+});
+
+test('用户已回答澄清时提示词要求直接查询、不再反问', () => {
+  const block = buildClarifyPromptBlock(
+    { question: '您指哪个时间段？', answer: '近7天' },
+    true
+  );
+  assert.match(block, /用户回答：近7天/);
+  assert.match(block, /不要再反问/);
+});
+
+test('用户跳过澄清时提示词要求按默认理解查询并写明假设', () => {
+  const block = buildClarifyPromptBlock({ question: '您指哪个时间段？', skipped: true }, true);
+  assert.match(block, /用户选择不回答/);
+  assert.match(block, /假设/);
+});
+
+test('关闭反问时给出“直接查询”的说明；正常模式返回空串', () => {
+  assert.match(buildClarifyPromptBlock(undefined, false), /关闭反问/);
+  assert.equal(buildClarifyPromptBlock(undefined, true), '');
 });
 
 console.log(`\n测试完成：${passed} 通过，${failures.length} 失败`);
