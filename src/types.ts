@@ -103,11 +103,31 @@ export interface QueryTrace {
   totalDurationMs: number;
 }
 
+/** 系统向用户发起的反问澄清 */
+export interface ClarificationRequest {
+  /** 反问的问题（简短中文） */
+  question: string;
+  /** 为什么要问 */
+  reason: string;
+  /** 2~4 个可直接点击的候选答案 */
+  options: string[];
+}
+
+/** 用户对上一轮反问的回应 */
+export interface ClarificationHandling {
+  /** 系统上一轮反问的问题 */
+  question: string;
+  /** 用户选择的选项或自己输入的文字（跳过时为空） */
+  answer?: string;
+  /** 用户选择了“不用问，直接查” */
+  skipped?: boolean;
+}
+
 export interface QueryResultPayload {
   id: string;
   dataSourceId: string;
   question: string;
-  status: 'success' | 'blocked' | 'error';
+  status: 'success' | 'blocked' | 'error' | 'clarify';
   errorMessage?: string;
   finalSql: string;
   columns: string[];
@@ -119,6 +139,10 @@ export interface QueryResultPayload {
   summary: string;
   trace: QueryTrace;
   createdAt: string;
+  /** status === 'clarify' 时存在：等待用户确认 */
+  clarification?: ClarificationRequest;
+  /** 本次查询是基于用户的澄清回答（或跳过）进行的 */
+  clarifyHandling?: ClarificationHandling;
 }
 
 export interface QueryHistoryItem {
