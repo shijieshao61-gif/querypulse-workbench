@@ -5,6 +5,11 @@ import { createServer as createViteServer } from 'vite';
 import type { ClarificationHandling, DataSourceCreatePayload } from './src/types.ts';
 import { previewTableSample, testAndIntrospectConnection } from './server/dbExecutor.ts';
 import { runTextToSqlPipeline, suggestCalibrationFromSchema } from './server/geminiSqlAgent.ts';
+import {
+  findFixedQuery,
+  listFixedQuestions,
+  runFixedQuery,
+} from './server/fixedQueries.ts';
 import { validateReadOnlySql } from './server/sqlGuard.ts';
 import {
   createDataSource,
@@ -17,6 +22,7 @@ import {
   listGlossaryTerms,
   listQueryHistory,
   listSqlExamples,
+  saveQueryHistory,
   updateDataSourceBlockedTables,
   updateDataSourceConnection,
   updateDataSourceSchema,
@@ -341,6 +347,22 @@ async function bootstrapServer() {
   });
 
   // --- Query History & Text-to-SQL Execution API ---
+  app.get('/api/fixed-queries', async (req, res) => {
+    try {
+      const dataSourceId = String(req.query.dataSourceId || 'sandbox-ecommerce');
+      const ds = await getDataSourceById(dataSourceId, false);
+      if (!ds) {
+        res.status(404).json({ error: '所选数据源不存在。' });
+        return;
+      }
+      res.json({ questions: listFixedQuestions(ds) });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : '读取常用问题失败，请稍后重试。',
+      });
+    }
+  });
+
   app.get('/api/history', async (req, res) => {
     try {
       const dataSourceId = String(req.query.dataSourceId || 'sandbox-ecommerce');
@@ -376,6 +398,27 @@ async function bootstrapServer() {
         const skipped = rawClarify.skipped === true;
         if (asked && (skipped || answer)) {
           clarify = { question: asked, ...(skipped ? { skipped: true } : { answer }) };
+        }
+      }
+
+      // 常用问题优先走确定性固定查询：命中即直接执行预置 SQL，不调用大模型
+      if (!clarify) {
+        const fixed = findFixedQuery(question, ds);
+        if (fixed) {
+          try {
+            const fixedResult = await runFixedQuery(ds, fixed);
+            if (fixedResult) {
+              try {
+                await saveQueryHistory(fixedResult);
+              } catch {
+                // 历史记录写入失败不影响本次查询结果
+              }
+              res.json({ result: fixedResult });
+              return;
+            }
+          } catch {
+            // 固定查询失败（或无数据），继续交给 AI 兜底
+          }
         }
       }
 
