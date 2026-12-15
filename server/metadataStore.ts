@@ -733,7 +733,9 @@ export async function listQueryHistory(dataSourceId: string, limit = 25): Promis
           ? hasEffectiveData(fullResult.rows)
             ? 'success'
             : 'error'
-          : fullResult.status;
+          : fullResult.status === 'blocked'
+            ? 'blocked'
+            : 'error';
       fullResult.trace.selfCorrectionCount = countEffectiveRepairs(fullResult.trace.attempts, outcome);
       if (fullResult.status === 'blocked' && !fullResult.trace.blockReason) {
         fullResult.trace.blockReason = fullResult.trace.attempts.some((attempt) => attempt.sql)
