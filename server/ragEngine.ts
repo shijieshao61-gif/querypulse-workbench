@@ -98,10 +98,10 @@ export function retrieveCalibrationContext(
 
   scoredTables.sort((a, b) => b.score - a.score);
 
-  // For lightweight schemas (<= 10 tables), pass all allowed tables so multi-table JOINs never miss bridge tables;
+  // For lightweight schemas (<= 16 tables), pass all allowed tables so multi-table JOINs never miss bridge tables;
   // for larger schemas, pass top 8 highest scoring tables.
   const selectedTables =
-    scoredTables.length <= 10
+    scoredTables.length <= 16
       ? scoredTables.map((s) => s.table)
       : scoredTables.slice(0, 8).map((s) => s.table);
 
