@@ -268,7 +268,7 @@ export default function DataSourceWorkspace({
           <div>
             <h1 className="text-xl font-semibold text-[#0F172A]">数据源连接与表结构管理</h1>
             <p className="mt-1 text-sm text-[#475569]">
-              开箱内置电商零售业务沙箱库，同时支持连接真实 PostgreSQL / MySQL 业务库并配置敏感受控表。
+              内置电商沙箱，可接入 PostgreSQL / MySQL 真实业务库，并配置敏感受控表。
             </p>
           </div>
           <button
@@ -370,7 +370,7 @@ export default function DataSourceWorkspace({
             表结构与敏感受控策略 · {activeDataSource.name}
           </h2>
           <span className="text-xs text-[#64748B]">
-            标记为「受控禁用」的表将被 AST 安全网关彻底拦截，无法通过自然语言查询
+            受控禁用的表将被 AST 安全网关拦截，无法查询
           </span>
         </div>
 
