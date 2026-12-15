@@ -10,6 +10,12 @@ import {
   normalizeSqlForComparison,
 } from '../server/querySignals.ts';
 import { buildClarifyPromptBlock, normalizeClarification } from '../server/clarify.ts';
+import {
+  FIXED_QUERIES,
+  findFixedQuery,
+  listFixedQuestions,
+  renderFixedSummary,
+} from '../server/fixedQueries.ts';
 
 let passed = 0;
 const failures: string[] = [];
@@ -236,6 +242,47 @@ test('用户跳过澄清时提示词要求按默认理解查询并写明假设',
 test('关闭反问时给出“直接查询”的说明；正常模式返回空串', () => {
   assert.match(buildClarifyPromptBlock(undefined, false), /关闭反问/);
   assert.equal(buildClarifyPromptBlock(undefined, true), '');
+});
+
+console.log('\n[5] 常用问题固定查询');
+
+const sandboxDs = { id: 'sandbox-ecommerce', isBuiltIn: true, databaseName: undefined };
+const jdDs = { id: 'ds-jd', isBuiltIn: false, databaseName: 'jd_ops' };
+
+test('常用问题共 20 条且按数据源分配', () => {
+  assert.equal(FIXED_QUERIES.length, 20);
+  assert.equal(listFixedQuestions(sandboxDs).length, 7);
+  assert.equal(listFixedQuestions(jdDs).length, 7);
+  assert.equal(listFixedQuestions({ id: 'ds-ec', isBuiltIn: false, databaseName: 'ecom_ops' }).length, 6);
+  assert.equal(listFixedQuestions({ id: 'ds-x', isBuiltIn: false, databaseName: 'other' }).length, 0);
+});
+
+test('问题文字只有完全一致（忽略标点空格大小写）才命中固定查询', () => {
+  const hit = findFixedQuery('11月的gmv是多少', sandboxDs);
+  assert.equal(hit?.id, 'F-SB-01');
+  const hit2 = findFixedQuery('  11月的 GMV 是多少? ', sandboxDs);
+  assert.equal(hit2?.id, 'F-SB-01');
+  assert.equal(findFixedQuery('11月的GMV环比增长了多少', sandboxDs), undefined);
+  assert.equal(findFixedQuery('11月的 GMV 是多少？', jdDs), undefined);
+});
+
+test('固定查询 SQL 全部通过只读 AST 校验', () => {
+  for (const fixed of FIXED_QUERIES) {
+    const dialect = fixed.dataSourceKey === 'sandbox-ecommerce' ? 'sqlite' : 'mysql';
+    const guard = validateReadOnlySql(fixed.sql, dialect);
+    assert.equal(guard.allowed, true, `${fixed.id}: ${guard.reason}`);
+  }
+});
+
+test('固定结论模板按行填充数字与首尾行', () => {
+  const text = renderFixedSummary(
+    '共 {rows} 个月，从 {first.month} 的 {first.gmv} 元到 {last.month} 的 {last.gmv} 元。',
+    [
+      { month: '2026-07', gmv: 12345.67 },
+      { month: '2026-11', gmv: 9999 },
+    ]
+  );
+  assert.equal(text, '共 2 个月，从 2026-07 的 12,345.67 元到 2026-11 的 9999 元。');
 });
 
 console.log(`\n测试完成：${passed} 通过，${failures.length} 失败`);
